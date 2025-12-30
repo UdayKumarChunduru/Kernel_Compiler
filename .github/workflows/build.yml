@@ -1,0 +1,379 @@
+name: Build Kernel
+run-name: >-
+  ${{ format('Build Kernel {0} for {1} {2}',
+    (contains(github.event.inputs.kernel_branch, 'susfs') && github.event.inputs.kpm == 'true') && 'with susfs+kpm' ||
+    contains(github.event.inputs.kernel_branch, 'susfs') && 'with susfs' ||
+    github.event.inputs.kpm == 'true' && 'with kpm' ||
+    '',
+    github.ref_name,
+    github.event.inputs.rom != '' && github.event.inputs.rom || 'AOSP+MIUI+OPLUS'
+  ) }}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_name:
+        description: 'Kernel name for the archive/release'
+        default: 'RealKing'
+        required: true
+        type: string
+      kernel_source_url:
+        description: 'Kernel Source URL'
+        default: https://github.com/UdayKumarChunduru/kernel_xiaomi_sm8250_mod
+        required: true
+        type: string
+      kernel_branch:
+        description: 'Kernel Branch (blank for all available branches in kernel source)'
+        default: ''
+        required: false
+        type: string
+      rom:
+        description: 'ROM Type (AOSP, MIUI, OPLUS, or leave blank for all)'
+        default: ''
+        required: false
+        type: choice
+        options:
+          - ''
+          - AOSP
+          - MIUI
+          - OPLUS
+      kpm:
+        description: 'KPM'
+        default: false
+        required: false
+        type: boolean
+      clang:
+        description: 'Clang'
+        default: 'aosp 21'
+        required: true
+        type: choice
+        options:
+          - 'aosp 21'
+          - 'aosp 20'
+          - 'WeebX Stable 20.0.0git'
+          - 'WeebX Stable 19.1.5'
+          - 'ZyC Stable 22.0.0git'
+          - 'Neutron 19.0.0git'
+      use_release:
+        description: |
+          Do you want to create a GitHub Release?
+          Note: Set the Notes in release_config.txt
+        default: false
+        required: false
+        type: boolean
+      release_tag:
+        description: 'Release tag (e.g., v18.0-Artful)'
+        default: 'v18.0-Artful'
+        required: false
+        type: string
+      pre_release:
+        description: 'Mark release as a prerelease'
+        default: false
+        required: false
+        type: boolean
+
+env:
+  TARGET_DEVICE: ${{ github.ref_name }}
+  KERNEL_NAME: ${{ github.event.inputs.kernel_name || 'Fortecipher' }}
+  KERNEL_SOURCE_URL: ${{ github.event.inputs.kernel_source_url }}
+  KPM: ${{ github.event.inputs.kpm || false }}
+  CLANG: ${{ github.event.inputs.clang || 'aosp 21' }}
+  USE_RELEASE: ${{ github.event.inputs.use_release || false }}
+  RELEASE_TAG: ${{ github.event.inputs.release_tag || 'v18.0-Artful' }}
+  PRE_RELEASE: ${{ github.event.inputs.pre_release || false }}
+  TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+  TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+  TG_TOPIC_ID: ${{ secrets.TG_TOPIC_ID }}
+
+jobs:
+  set-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      total_builds: ${{ steps.set-matrix.outputs.total_builds }}
+    steps:
+      - name: Set Matrix
+        id: set-matrix
+        run: |
+          # Handle ROM selection
+          ROM="${{ github.event.inputs.rom }}"
+          case "$ROM" in
+            AOSP|MIUI|OPLUS) ROM_ARRAY=("$ROM") ;;
+            *) ROM_ARRAY=("AOSP" "MIUI" "OPLUS") ;;
+          esac
+
+          # Handle kernel branch selection
+          KERNEL_BRANCH="${{ github.event.inputs.kernel_branch }}"
+          [[ -z "$KERNEL_BRANCH" ]] \
+            && { echo "Fetching all branches from kernel repo..."; readarray -t BRANCH_ARRAY < <(git ls-remote --heads "$KERNEL_SOURCE_URL" | awk -F'/' '{print $NF}'); echo "Fetched branches: ${BRANCH_ARRAY[*]}"; } \
+            || { BRANCH_ARRAY=("$KERNEL_BRANCH"); echo "Selected branch: ${BRANCH_ARRAY[*]}"; }
+
+          # Calculate total builds
+          TOTAL_BUILDS=$((${#ROM_ARRAY[@]} * ${#BRANCH_ARRAY[@]}))
+          echo "Total builds: $TOTAL_BUILDS"
+          echo "total_builds=$TOTAL_BUILDS" >> $GITHUB_OUTPUT
+
+          # Convert arrays to JSON format
+          ROMS_JSON=$(printf '%s\n' "${ROM_ARRAY[@]}" | jq -R . | jq -s -c .)
+          BRANCHES_JSON=$(printf '%s\n' "${BRANCH_ARRAY[@]}" | jq -R . | jq -s -c .)
+
+          MATRIX=$(jq -n -c --argjson rom_types "$ROMS_JSON" --argjson kernel_branches "$BRANCHES_JSON" \
+            '{ rom_type: $rom_types, kernel_branch: $kernel_branches }')
+
+          echo "Generated matrix: $MATRIX"
+          echo "matrix=$MATRIX" >> $GITHUB_OUTPUT
+
+  build-kernel:
+    needs: set-matrix
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: ${{ fromJson(needs.set-matrix.outputs.matrix) }}
+    timeout-minutes: 120
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Checkout repository
+        id: checkout-repo
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+
+      - name: Setup Kernel Archive Naming
+        id: archive-name
+        run: |
+          export ROM_TYPE=$(echo "${{ matrix.rom_type }}" | tr '[:upper:]' '[:lower:]')
+          export SANITIZED_KERNEL_URL=$(echo "$KERNEL_SOURCE_URL" | sed 's|\.git$||' | sed 's|/$||')
+          export KERNEL_REPO_PATH=$(echo "$SANITIZED_KERNEL_URL" | sed 's|https://github.com/||')
+          export KERNEL_REPO_OWNER=$(echo "$KERNEL_REPO_PATH" | cut -d'/' -f1)
+          export KERNEL_REPO_NAME=$(echo "$KERNEL_REPO_PATH" | cut -d'/' -f2)
+          export BRANCH_PART=$(echo "${{ matrix.kernel_branch }}" | grep -oi 'susfs' || true | tr '[:upper:]' '[:lower:]')
+          export SANITIZED_BRANCH=$(echo "${{ matrix.kernel_branch }}" | sed 's/[^a-zA-Z0-9_]/_/g')
+          export LATEST_COMMIT=$(git ls-remote "$KERNEL_SOURCE_URL" "refs/heads/${{ matrix.kernel_branch }}" | awk '{print $1}' | cut -c1-7)
+          export KPM_PART=$([[ "$KPM" == "true" ]] && echo "kpm" || true)
+          export TARGET_DEVICE_LOWER=$(echo "$TARGET_DEVICE" | tr '[:upper:]' '[:lower:]')
+          export KERNEL_TYPE=$(echo "Unofficial" | tr '[:upper:]' '[:lower:]')
+          export TIME="$(date "+%Y%m%d%H%M")"
+
+          # Kernel zip filename
+          export ZIP_NAME="${KERNEL_NAME}${BRANCH_PART:+-$BRANCH_PART}${KPM_PART:+-$KPM_PART}-${TARGET_DEVICE_LOWER}-${ROM_TYPE}-${KERNEL_TYPE}-${RELEASE_TAG}-${TIME}.zip"
+
+          echo "ROM_TYPE=$ROM_TYPE" >> $GITHUB_ENV
+          echo "SANITIZED_KERNEL_URL=$SANITIZED_KERNEL_URL" >> $GITHUB_ENV
+          echo "KERNEL_REPO_OWNER=$KERNEL_REPO_OWNER" >> $GITHUB_ENV
+          echo "KERNEL_REPO_NAME=$KERNEL_REPO_NAME" >> $GITHUB_ENV
+          echo "SANITIZED_BRANCH=$SANITIZED_BRANCH" >> $GITHUB_ENV
+          echo "COMMIT_HASH=$LATEST_COMMIT" >> $GITHUB_ENV
+          echo "ZIP_NAME=$ZIP_NAME" >> $GITHUB_ENV
+          echo "KERNEL ZIP FILENAME: $ZIP_NAME"
+
+      - name: Cache apt packages
+        id: cache-apt
+        uses: actions/cache@v4
+        with:
+          path: ~/.aptcache
+          key: apt-${{ runner.os }}-v1
+
+      - name: Install apt dependencies
+        id: install-dependencies
+        run: |
+          echo "Setting up apt dependencies..."
+
+          if [[ "${{ steps.cache-apt.outputs.cache-hit }}" != 'true' ]]; then
+            echo "Cache miss - Installing apt dependencies..."
+            sudo apt-get update
+            sudo apt-get install -y --install-recommends jq bc python3 software-properties-common build-essential libelf-dev \
+            libssl-dev libncurses-dev libhiredis1.1.0 flex bison ccache curl wget git p7zip-full tar gzip zstd \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+            # Cache the installation
+            mkdir -p ~/.aptcache
+            sudo find /var/cache/apt /var/lib/apt /usr/lib/apt /etc/apt -type f ! -name "*lock*" -exec cp --parents {} ~/.aptcache/ \; || true
+            echo "All dependencies installed and cached"
+          else
+            echo "Cache hit - restoring..."
+            sudo cp -r ~/.aptcache/* / || true
+            sudo apt-get install -y --fix-broken
+            echo "Cached packages restored"
+          fi
+
+      - name: Clone Kernel Source
+        id: clone-kernel
+        run: |
+          echo "Setting up kernel source..."
+          rm -rf Kernel
+          echo "Cloning $KERNEL_SOURCE_URL kernel source (branch: ${{ matrix.kernel_branch }})"
+          git clone --depth 1 --branch "${{ matrix.kernel_branch }}" "$KERNEL_SOURCE_URL" Kernel
+          echo "Kernel source cloned to: $(pwd)/Kernel"
+
+      - name: Cache Clang
+        id: cache-clang
+        uses: actions/cache@v4
+        with:
+          path: Kernel/clang
+          key: clang-${{ env.CLANG }}
+
+      - name: Download and Setup Clang
+        id: clang
+        if: steps.cache-clang.outputs.cache-hit != 'true'
+        working-directory: Kernel
+        run: |
+          case "${{ env.CLANG }}" in
+            "aosp 21")  CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/508ea7dd0d8f681904d0422e98af9613aaabf180/clang-r574158.tar.gz" ;;
+            "aosp 20")  CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz" ;;
+            "WeebX Stable 20.0.0git") CLANG_URL="https://github.com/XSans0/WeebX-Clang/releases/download/WeebX-Clang-20.0.0git-release/WeebX-Clang-20.0.0git.tar.gz" ;;
+            "WeebX Stable 19.1.5")    CLANG_URL="https://github.com/XSans0/WeebX-Clang/releases/download/WeebX-Clang-19.1.5-release/WeebX-Clang-19.1.5.tar.gz" ;;
+            "ZyC Stable 22.0.0git")   CLANG_URL="https://github.com/ZyCromerZ/Clang/releases/download/22.0.0git-20250928-release/Clang-22.0.0git-20250928.tar.gz" ;;
+            "Neutron 19.0.0git")      CLANG_URL="https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/10032024/neutron-clang-10032024.tar.zst" ;;
+            *) echo "Unknown Clang option! Falling back to aosp 20";
+               CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz" ;;
+          esac
+
+          mkdir -p clang && cd clang
+          C_OUT="clang.tar.${CLANG_URL##*.}"
+          echo "Downloading ${{ env.CLANG }}"
+          wget -O "$C_OUT" -q --show-progress --progress=bar:force:noscroll --retry-connrefused "$CLANG_URL"
+
+          # Extract
+          [[ $C_OUT == *.gz ]]  && tar -xvzf "$C_OUT" \
+          || [[ $C_OUT == *.zst ]] && unzstd -d "$C_OUT" && tar -xvf clang.tar && rm -f clang.tar \
+          || { echo "Unsupported archive type: $CLANG_URL"; exit 1; }
+
+          rm -f "$C_OUT"
+          echo "${{ env.CLANG }} Clang ready!"
+
+      - name: Setup Kernel Manager
+        id: setup-sumanager
+        working-directory: Kernel
+        run: |
+          for f in managerpatch.sh nextpatch.sh ksupatch.sh; do [ -f "$f" ] && mv "$f" setup_sumanager.sh || :; done
+          [ -f setup_sumanager.sh ] && bash setup_sumanager.sh || :
+          echo "Kernel manager setup completed"
+
+      - name: Build Kernel for ${{ matrix.rom_type }} (${{ matrix.kernel_branch }})
+        id: build-kernel
+        working-directory: Kernel
+        env:
+          JOB_INDEX: ${{ strategy.job-index }}
+          JOB_TOTAL: ${{ strategy.job-total }}
+          TOTAL_BUILDS: ${{ needs.set-matrix.outputs.total_builds }}
+          KERNEL_BRANCH: ${{ matrix.kernel_branch }}
+        run: |
+          echo "=============================================="
+          echo "        BUILDING ${{ matrix.rom_type }} KERNEL (${{ matrix.kernel_branch }})"
+          echo "=============================================="
+
+          chmod +x $GITHUB_WORKSPACE/build.sh
+          bash $GITHUB_WORKSPACE/build.sh
+
+      - name: Upload ${{ matrix.rom_type }} (${{ matrix.kernel_branch }}) Artifact
+        id: upload-artifact
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v5
+        with:
+          name: ${{ env[format('ZIP_NAME_{0}_{1}', matrix.rom_type, env.SANITIZED_BRANCH)] }}
+          path: ${{ env[format('ZIP_PATH_{0}_{1}', matrix.rom_type, env.SANITIZED_BRANCH)] }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Process Release Configs
+        id: release-config
+        if: ${{ always() && hashFiles('release_config.txt') != '' }}
+        run: |
+          echo "Processing release Config..."
+          # Release Title
+          RELEASE_TITLE=$(grep -v '^#' release_config.txt | head -n 1 | sed -e "s/\\\$release_tag/$RELEASE_TAG/g" -e "s/\\\$kernel_name/$KERNEL_NAME/g" -e "s/\\\$target_device/$TARGET_DEVICE/g")
+          echo "RELEASE_TITLE=$RELEASE_TITLE" >> $GITHUB_ENV
+
+          # Release Notes
+          awk '!/^#/ {
+            if (!seen++) next
+            print
+          }' release_config.txt | sed -e "s/\\\$release_tag/$RELEASE_TAG/g" -e "s/\\\$kernel_name/$KERNEL_NAME/g" -e "s/\\\$target_device/$TARGET_DEVICE/g" > final_release_notes.txt
+
+          echo "¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯¯"
+          cat final_release_notes.txt
+          echo "_______________________________________________"
+          echo "Release title and notes processed!"
+
+      - name: Build Summary and GitHub Release
+        id: build-github-release
+        if: ${{ always() && github.event.inputs.use_release == 'true' && github.event_name == 'workflow_dispatch' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          echo "=============================================="
+          echo "              BUILD SUMMARY"
+          echo "=============================================="
+          echo "Build process completed!"
+          echo ""
+
+          # Get the correct ZIP path for this matrix job
+          ZIP_PATH_VAR="ZIP_PATH_${{ matrix.rom_type }}_${{ env.SANITIZED_BRANCH }}"
+          ZIP_PATH="${!ZIP_PATH_VAR}"
+
+          export CURRENT_RUN_ID="${{ github.run_id }}"
+          echo "Workflow Run ID: $CURRENT_RUN_ID"
+
+          echo "Build Results:"
+          [[ -f "$ZIP_PATH" ]] && {
+            echo "${{ matrix.rom_type }} Kernel (${{ matrix.kernel_branch }}): SUCCESS"
+            echo "GitHub Releases (zip files only)"
+            echo ""
+            echo "Preparing GitHub Release..."
+
+            # Verify files exist
+            VALID_FILES=()
+            [[ -f "$ZIP_PATH" ]] && VALID_FILES+=("$ZIP_PATH") && echo "Added to release: $(basename "$ZIP_PATH")"
+
+            [[ ${#VALID_FILES[@]} -eq 0 ]] && { echo "No valid build files found for release"; exit 1; }
+
+            echo "Release Tag: $RELEASE_TAG"
+            echo "Release Title: $RELEASE_TITLE"
+            echo -e "Files to include in release:"
+            printf "%s\n" "${VALID_FILES[@]}"
+
+            # Check if release exists
+            if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+              RELEASE_BODY=$(gh release view "$RELEASE_TAG" --json body -q .body)
+              [[ "$RELEASE_BODY" == *"Workflow Run ID: $CURRENT_RUN_ID"* ]] && {
+                echo "Adding files to existing release from current workflow..."
+                gh release upload "$RELEASE_TAG" "${VALID_FILES[@]}" --clobber
+                RELEASE_URL=$(gh release view "$RELEASE_TAG" --json url -q .url)
+                echo "RELEASE_URL=$RELEASE_URL" >> $GITHUB_ENV
+                echo "RELEASE_URL=$RELEASE_URL" >> $GITHUB_OUTPUT
+              } || {
+                echo "Release tag '$RELEASE_TAG' already exists from a previous run!"
+                echo "Use a different release tag for new builds."
+                exit 1
+              }
+            else
+              echo "Creating new release..."
+              echo -e "\n\n<!-- Workflow Run ID: $CURRENT_RUN_ID -->" >> final_release_notes.txt
+
+              gh release create "$RELEASE_TAG" \
+                --title "$RELEASE_TITLE" \
+                --notes-file final_release_notes.txt \
+                --prerelease=$PRE_RELEASE \
+                "${VALID_FILES[@]}"
+
+              RELEASE_URL=$(gh release view "$RELEASE_TAG" --json url -q .url)
+              echo "RELEASE_URL=$RELEASE_URL" >> $GITHUB_ENV
+              echo "RELEASE_URL=$RELEASE_URL" >> $GITHUB_OUTPUT
+            fi
+
+            FULL_NAME=$(curl -s -H "Authorization: token $GITHUB_TOKEN" "https://api.github.com/users/$GITHUB_ACTOR" | jq -r '.name // empty')
+            echo "Uploader: ${FULL_NAME:+$FULL_NAME }@$GITHUB_ACTOR"
+
+            RELEASE_ID=$(gh api "repos/${{ github.repository }}/releases/tags/$RELEASE_TAG" --jq '.id')
+            echo "GitHub Release ID: $RELEASE_ID"
+            echo "Commit SHA: ${GITHUB_SHA::7}"
+            echo "GitHub Release created successfully!"
+          } || {
+            echo "${{ matrix.rom_type }} Kernel (${{ matrix.kernel_branch }}): FAILED"
+            echo "No release created (build failed)"
+          }
