@@ -1,0 +1,19 @@
+# Release Title
+$kernel_name Kernel $release_tag - $target_device
+
+# Release Notes
+Changelogs:
+
+Added `susfs v1.5.5` patch
+Added more `ksu` manager support, current supported list:
+
+- ksun
+- official ksu
+- mksu
+- rksu
+- ksu magic
+- sukisu
+
+---
+
+Reach out for Support: [Uday](https://t.me/fortecipher)
